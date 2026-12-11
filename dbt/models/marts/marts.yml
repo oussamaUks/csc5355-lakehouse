@@ -1,0 +1,49 @@
+version: 2
+
+models:
+  - name: fct_orders
+    description: One row per order (current state), with items and payment. Iceberg table partitioned by month(order_ts).
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_id
+              config:
+                # Silver customers is merged before Silver orders: a customer created in between
+                # can be missing for a few seconds of orders -> warn, fail only if it is many
+                warn_if: ">0"
+                error_if: ">50"
+      - name: channel
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["web", "mobile", "store"]
+  - name: dim_customers
+    description: One row per customer with lifetime value and value tier.
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+  - name: dim_products
+    description: One row per product with units sold, revenue and revenue rank.
+    columns:
+      - name: product_id
+        data_tests: [unique, not_null]
+  - name: agg_daily_sales
+    description: Daily KPIs per channel.
+  - name: agg_monthly_sales
+    description: Monthly revenue, month-over-month growth and year-to-date total.
+    columns:
+      - name: order_month
+        data_tests: [unique, not_null]
+  - name: agg_region_segment
+    description: Quarterly revenue by region and customer segment.
+  - name: agg_payment_methods
+    description: Payment mix and refund rate per method.
+    columns:
+      - name: method
+        data_tests: [unique]

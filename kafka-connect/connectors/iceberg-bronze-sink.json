@@ -1,0 +1,34 @@
+{
+  "connector.class": "org.apache.iceberg.connect.IcebergSinkConnector",
+  "tasks.max": "3",
+  "topics.regex": "atlasshop\\.shop\\..*",
+  "consumer.override.metadata.max.age.ms": "30000",
+
+  "transforms": "debezium",
+  "transforms.debezium.type": "org.apache.iceberg.connect.transforms.DebeziumTransform",
+  "transforms.debezium.cdc.target.pattern": "bronze.{table}",
+
+  "iceberg.tables.dynamic-enabled": "true",
+  "iceberg.tables.route-field": "_cdc.target",
+  "iceberg.tables.auto-create-enabled": "true",
+  "iceberg.tables.evolve-schema-enabled": "true",
+  "iceberg.tables.auto-create-props.format-version": "2",
+  "iceberg.tables.auto-create-props.write.format.default": "parquet",
+  "iceberg.tables.auto-create-props.write.parquet.compression-codec": "zstd",
+  "iceberg.tables.auto-create-props.write.parquet.row-group-size-bytes": "16777216",
+  "iceberg.tables.auto-create-props.write.target-file-size-bytes": "134217728",
+
+  "iceberg.control.topic": "iceberg-control",
+  "iceberg.control.commit.interval-ms": "60000",
+
+  "iceberg.catalog.type": "rest",
+  "iceberg.catalog.uri": "http://iceberg-rest:8181",
+  "iceberg.catalog.io-impl": "org.apache.iceberg.aws.s3.S3FileIO",
+  "iceberg.catalog.s3.endpoint": "http://minio-lb:9000",
+  "iceberg.catalog.s3.path-style-access": "true",
+  "iceberg.catalog.s3.access-key-id": "__MINIO_USER__",
+  "iceberg.catalog.s3.secret-access-key": "__MINIO_PASSWORD__",
+  "iceberg.catalog.client.region": "us-east-1",
+
+  "errors.tolerance": "none"
+}

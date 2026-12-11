@@ -1,0 +1,137 @@
+# =====================================================================
+# CSC5355 Lakehouse – docker-compose (Phase 1: primary + 2 streaming replicas)
+# Later phases add: pg replicas, kafka x3, connect x2, minio x3, iceberg-rest,
+# spark, trino, airflow, dbt — all on the same "lakehouse-net" network.
+# =====================================================================
+name: csc5355-lakehouse
+
+networks:
+  lakehouse-net:
+    name: lakehouse-net
+    driver: bridge
+
+volumes:
+  pg-primary-data:
+  pg-replica1-data:
+  pg-replica2-data:
+
+services:
+  pg-primary:
+    image: postgres:${POSTGRES_VERSION}
+    container_name: pg-primary
+    hostname: pg-primary
+    environment:
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    command: >
+      postgres
+      -c wal_level=logical
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c wal_keep_size=1GB
+      -c hot_standby=on
+      -c hot_standby_feedback=on
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-primary-data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [lakehouse-net]
+
+  pg-replica1:
+    image: postgres:${POSTGRES_VERSION}
+    container_name: pg-replica1
+    hostname: pg-replica1
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      PRIMARY_HOST: pg-primary
+      SLOT_NAME: replica1_slot
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    entrypoint: ["/bin/bash", "/replica/entrypoint.sh"]
+    # Same settings as the primary (required for a standby that may be promoted),
+    # plus PG17 slot synchronisation so Debezium's logical slot survives a failover.
+    command: >
+      -c wal_level=logical
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c wal_keep_size=1GB
+      -c hot_standby=on
+      -c hot_standby_feedback=on
+      -c sync_replication_slots=on
+    ports:
+      - "5433:5432"
+    volumes:
+      - pg-replica1-data:/var/lib/postgresql/data
+      - ./postgres/replica:/replica:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks: [lakehouse-net]
+
+  pg-replica2:
+    image: postgres:${POSTGRES_VERSION}
+    container_name: pg-replica2
+    hostname: pg-replica2
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      PRIMARY_HOST: pg-primary
+      SLOT_NAME: replica2_slot
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    entrypoint: ["/bin/bash", "/replica/entrypoint.sh"]
+    # Same settings as the primary (required for a standby that may be promoted),
+    # plus PG17 slot synchronisation so Debezium's logical slot survives a failover.
+    command: >
+      -c wal_level=logical
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c wal_keep_size=1GB
+      -c hot_standby=on
+      -c hot_standby_feedback=on
+      -c sync_replication_slots=on
+    ports:
+      - "5434:5432"
+    volumes:
+      - pg-replica2-data:/var/lib/postgresql/data
+      - ./postgres/replica:/replica:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks: [lakehouse-net]
+
+  generator:
+    build: ./data-generator
+    container_name: data-generator
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      # all nodes listed: libpq connects to whichever one is writable (client-side failover)
+      PGHOST: pg-primary,pg-replica1,pg-replica2
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB}
+      PGUSER: shop_app
+      PGPASSWORD: shop_app_pw
+      GEN_RATE: ${GEN_RATE}
+      GEN_BACKFILL_MONTHS: ${GEN_BACKFILL_MONTHS}
+      GEN_ORDERS_PER_DAY: ${GEN_ORDERS_PER_DAY}
+      GEN_CUSTOMERS: ${GEN_CUSTOMERS}
+    command: ["stream"]
+    restart: unless-stopped         # after a failover, restart and reconnect to the new primary
+    profiles: ["workload"]          # started explicitly, not by a plain `up`
+    networks: [lakehouse-net]

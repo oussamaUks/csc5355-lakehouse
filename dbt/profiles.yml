@@ -1,0 +1,16 @@
+# dbt connects to Trino (no password: Trino runs without authentication on the private network)
+atlasshop:
+  target: dev
+  outputs:
+    dev:
+      type: trino
+      method: none
+      user: dbt
+      host: trino
+      port: 8080
+      http_scheme: http
+      database: lake          # Trino catalog = Iceberg REST catalog
+      schema: gold            # dbt builds every model in lake.gold
+      threads: 4
+      session_properties:
+        query_max_run_time: 10m

@@ -1,0 +1,489 @@
+# =====================================================================
+# CSC5355 Lakehouse - docker-compose (Phase 4: + Kafka Connect x2 with Debezium CDC + Iceberg sink)
+# Later phases add:
+# spark, trino, airflow, dbt - all on the same "lakehouse-net" network.
+# =====================================================================
+name: csc5355-lakehouse
+
+networks:
+  lakehouse-net:
+    name: lakehouse-net
+    driver: bridge
+
+volumes:
+  pg-primary-data:
+  pg-replica1-data:
+  pg-replica2-data:
+  kafka1-data:
+  kafka2-data:
+  kafka3-data:
+  minio1-data1:
+  minio1-data2:
+  minio2-data1:
+  minio2-data2:
+  minio3-data1:
+  minio3-data2:
+
+# ---------------------------------------------------------------------
+# Settings shared by the 3 Spark containers (standalone cluster, Phase 5)
+# ---------------------------------------------------------------------
+x-spark-common: &spark-common
+  build:
+    context: ./spark
+    args:
+      SPARK_VERSION: ${SPARK_VERSION}
+      ICEBERG_VERSION: ${ICEBERG_VERSION}
+  image: csc5355-lakehouse-spark:${SPARK_VERSION}
+  environment:
+    AWS_ACCESS_KEY_ID: ${MINIO_SPARK_USER}        # least-privilege account (warehouse bucket only)
+    AWS_SECRET_ACCESS_KEY: ${MINIO_SPARK_PASSWORD}
+    AWS_REGION: us-east-1
+    SPARK_DAEMON_MEMORY: 384m
+  volumes:
+    - ./spark/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    - ./spark/conf/log4j2.properties:/opt/spark/conf/log4j2.properties:ro
+    - ./spark/jobs:/opt/spark/jobs:ro
+  restart: unless-stopped
+  networks: [lakehouse-net]
+
+# ---------------------------------------------------------------------
+# Settings shared by the 3 Kafka nodes (KRaft mode: no ZooKeeper).
+# Every node is both broker and controller (combined mode); the 3 controllers
+# form a Raft quorum that stores the cluster metadata.
+# ---------------------------------------------------------------------
+x-kafka-common: &kafka-common
+  CLUSTER_ID: ${KAFKA_CLUSTER_ID}
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka1:9093,2@kafka2:9093,3@kafka3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  # --- replication / durability ---
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3          # every partition has 3 copies
+  KAFKA_MIN_INSYNC_REPLICAS: 2                 # acks=all succeeds while >= 2 replicas are in sync
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false" # never elect an out-of-sync replica (no data loss)
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  # --- partitioning ---
+  KAFKA_NUM_PARTITIONS: 6                      # default for auto-created topics (CDC topics)
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+  # --- retention (keeps disk usage bounded) ---
+  KAFKA_LOG_RETENTION_HOURS: 48
+  KAFKA_LOG_ROLL_HOURS: 6                      # roll segments so old data can actually be deleted
+  KAFKA_LOG_SEGMENT_BYTES: 268435456           # 256 MB segments
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_HEAP_OPTS: -Xms1g -Xmx1g
+
+x-kafka-healthcheck: &kafka-healthcheck
+  test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 > /dev/null 2>&1"]
+  interval: 10s
+  timeout: 15s
+  retries: 12
+  start_period: 30s
+
+# ---------------------------------------------------------------------
+# MinIO: 3 nodes x 2 drives = 6 drives in ONE erasure set.
+# Default parity for 6 drives is EC:3 (3 data + 3 parity shards per object):
+#   read quorum = 3 drives, write quorum = 4 drives
+#   -> the cluster keeps reading AND writing with 1 node (2 drives) down.
+# Image: the official minio/minio images were deleted from Docker Hub (Sept 2026);
+# we use Chainguard's maintained build of the same MinIO server (no shell inside).
+# ---------------------------------------------------------------------
+x-minio-common: &minio-common
+  image: ${MINIO_IMAGE}
+  user: "0:0"                               # write access to the named volumes
+  command: server http://minio{1...3}/data{1...2} --console-address ":9001"
+  environment:
+    MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+    MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    MINIO_PROMETHEUS_AUTH_TYPE: public      # /minio/v2/metrics/cluster for Prometheus (observability)
+  restart: unless-stopped
+  networks: [lakehouse-net]
+
+# ---------------------------------------------------------------------
+# Kafka Connect: 2 distributed workers in one Connect cluster (group.id lakehouse-connect).
+# Connectors and their tasks are spread over the workers; if one dies, the other takes over.
+# ---------------------------------------------------------------------
+x-connect-common: &connect-common
+  build:
+    context: ./kafka-connect
+    args:
+      KAFKA_VERSION: ${KAFKA_VERSION}
+      ICEBERG_CONNECT_VERSION: ${ICEBERG_CONNECT_VERSION}
+      HADOOP_VERSION: ${HADOOP_VERSION}
+      DEBEZIUM_VERSION: ${DEBEZIUM_VERSION}
+  image: csc5355-lakehouse-connect:${KAFKA_VERSION}
+  depends_on:
+    kafka1: {condition: service_healthy}
+    kafka2: {condition: service_healthy}
+    kafka3: {condition: service_healthy}
+    iceberg-rest: {condition: service_started}
+  environment:
+    KAFKA_HEAP_OPTS: -Xms1g -Xmx2g
+    AWS_REGION: us-east-1
+  volumes:
+    - ./kafka-connect/config:/opt/connect-config:ro
+  healthcheck:
+    test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8083/ || exit 1"]
+    interval: 10s
+    timeout: 5s
+    retries: 18
+    start_period: 40s
+  restart: unless-stopped
+  networks: [lakehouse-net]
+
+services:
+  pg-primary:
+    image: postgres:${POSTGRES_VERSION}
+    container_name: pg-primary
+    hostname: pg-primary
+    environment:
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    command: >
+      postgres
+      -c wal_level=logical
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c wal_keep_size=1GB
+      -c hot_standby=on
+      -c hot_standby_feedback=on
+      -c sync_replication_slots=on
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-primary-data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [lakehouse-net]
+
+  pg-replica1:
+    image: postgres:${POSTGRES_VERSION}
+    container_name: pg-replica1
+    hostname: pg-replica1
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      PRIMARY_HOST: pg-primary
+      SLOT_NAME: replica1_slot
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    entrypoint: ["/bin/bash", "/replica/entrypoint.sh"]
+    # Same settings as the primary (required for a standby that may be promoted),
+    # plus PG17 slot synchronisation so Debezium's logical slot survives a failover.
+    command: >
+      -c wal_level=logical
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c wal_keep_size=1GB
+      -c hot_standby=on
+      -c hot_standby_feedback=on
+      -c sync_replication_slots=on
+    ports:
+      - "5433:5432"
+    volumes:
+      - pg-replica1-data:/var/lib/postgresql/data
+      - ./postgres/replica:/replica:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks: [lakehouse-net]
+
+  pg-replica2:
+    image: postgres:${POSTGRES_VERSION}
+    container_name: pg-replica2
+    hostname: pg-replica2
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      PRIMARY_HOST: pg-primary
+      SLOT_NAME: replica2_slot
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    entrypoint: ["/bin/bash", "/replica/entrypoint.sh"]
+    # Same settings as the primary (required for a standby that may be promoted),
+    # plus PG17 slot synchronisation so Debezium's logical slot survives a failover.
+    command: >
+      -c wal_level=logical
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c wal_keep_size=1GB
+      -c hot_standby=on
+      -c hot_standby_feedback=on
+      -c sync_replication_slots=on
+    ports:
+      - "5434:5432"
+    volumes:
+      - pg-replica2-data:/var/lib/postgresql/data
+      - ./postgres/replica:/replica:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks: [lakehouse-net]
+
+  kafka1:
+    image: apache/kafka:${KAFKA_VERSION}
+    container_name: kafka1
+    hostname: kafka1
+    environment:
+      <<: *kafka-common
+      KAFKA_NODE_ID: 1
+      # PLAINTEXT = traffic inside Docker, CONTROLLER = Raft quorum, EXTERNAL = from Windows (localhost)
+      KAFKA_LISTENERS: PLAINTEXT://:19092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka1:19092,EXTERNAL://localhost:29092
+    ports:
+      - "29092:29092"
+    volumes:
+      - kafka1-data:/var/lib/kafka/data
+    healthcheck: *kafka-healthcheck
+    networks: [lakehouse-net]
+
+  kafka2:
+    image: apache/kafka:${KAFKA_VERSION}
+    container_name: kafka2
+    hostname: kafka2
+    environment:
+      <<: *kafka-common
+      KAFKA_NODE_ID: 2
+      # PLAINTEXT = traffic inside Docker, CONTROLLER = Raft quorum, EXTERNAL = from Windows (localhost)
+      KAFKA_LISTENERS: PLAINTEXT://:19092,CONTROLLER://:9093,EXTERNAL://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka2:19092,EXTERNAL://localhost:29093
+    ports:
+      - "29093:29093"
+    volumes:
+      - kafka2-data:/var/lib/kafka/data
+    healthcheck: *kafka-healthcheck
+    networks: [lakehouse-net]
+
+  kafka3:
+    image: apache/kafka:${KAFKA_VERSION}
+    container_name: kafka3
+    hostname: kafka3
+    environment:
+      <<: *kafka-common
+      KAFKA_NODE_ID: 3
+      # PLAINTEXT = traffic inside Docker, CONTROLLER = Raft quorum, EXTERNAL = from Windows (localhost)
+      KAFKA_LISTENERS: PLAINTEXT://:19092,CONTROLLER://:9093,EXTERNAL://:29094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka3:19092,EXTERNAL://localhost:29094
+    ports:
+      - "29094:29094"
+    volumes:
+      - kafka3-data:/var/lib/kafka/data
+    healthcheck: *kafka-healthcheck
+    networks: [lakehouse-net]
+
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:${KAFKA_UI_VERSION}
+    container_name: kafka-ui
+    depends_on:
+      kafka1: {condition: service_healthy}
+      kafka2: {condition: service_healthy}
+      kafka3: {condition: service_healthy}
+    environment:
+      KAFKA_CLUSTERS_0_NAME: lakehouse
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:19092,kafka2:19092,kafka3:19092
+      DYNAMIC_CONFIG_ENABLED: "true"
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: lakehouse-connect
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://connect1:8083
+    ports:
+      - "8085:8080"                 # http://localhost:8085
+    networks: [lakehouse-net]
+
+  minio1:
+    <<: *minio-common
+    container_name: minio1
+    hostname: minio1
+    volumes:
+      - minio1-data1:/data1
+      - minio1-data2:/data2
+
+  minio2:
+    <<: *minio-common
+    container_name: minio2
+    hostname: minio2
+    volumes:
+      - minio2-data1:/data1
+      - minio2-data2:/data2
+
+  minio3:
+    <<: *minio-common
+    container_name: minio3
+    hostname: minio3
+    volumes:
+      - minio3-data1:/data1
+      - minio3-data2:/data2
+
+  minio-lb:
+    image: nginx:${NGINX_VERSION}
+    container_name: minio-lb
+    hostname: minio-lb
+    depends_on: [minio1, minio2, minio3]
+    volumes:
+      - ./minio/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "9000:9000"                 # S3 API  -> http://localhost:9000
+      - "9001:9001"                 # Console -> http://localhost:9001
+    healthcheck:                    # healthy = MinIO cluster has write quorum
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/minio/health/cluster || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 20s
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  iceberg-rest:
+    image: tabulario/iceberg-rest:${ICEBERG_REST_VERSION}
+    container_name: iceberg-rest
+    hostname: iceberg-rest
+    depends_on:
+      pg-primary: {condition: service_healthy}
+      minio-lb: {condition: service_healthy}
+    environment:
+      # catalog metadata in the replicated Postgres cluster; the JDBC driver picks the writable node
+      CATALOG_CATALOG__IMPL: org.apache.iceberg.jdbc.JdbcCatalog
+      CATALOG_URI: jdbc:postgresql://pg-primary:5432,pg-replica1:5432,pg-replica2:5432/iceberg_catalog?targetServerType=primary
+      CATALOG_JDBC_USER: iceberg
+      CATALOG_JDBC_PASSWORD: iceberg_pw
+      # table data + metadata files in MinIO, through the load balancer
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio-lb:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      AWS_ACCESS_KEY_ID: ${MINIO_CATALOG_USER}          # least-privilege account (warehouse bucket only)
+      AWS_SECRET_ACCESS_KEY: ${MINIO_CATALOG_PASSWORD}
+      AWS_REGION: us-east-1
+    ports:
+      - "8181:8181"                 # REST catalog -> http://localhost:8181/v1/config
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  connect1:
+    <<: *connect-common
+    container_name: connect1
+    hostname: connect1
+    command: ["/opt/connect-config/connect1.properties"]
+    ports:
+      - "18083:8083"                # Connect REST API -> http://localhost:18083/connectors
+                                    # (host port 8083 is often inside a Windows/Hyper-V reserved port range)
+
+  connect2:
+    <<: *connect-common
+    container_name: connect2
+    hostname: connect2
+    command: ["/opt/connect-config/connect2.properties"]
+    ports:
+      - "18084:8083"
+
+  # ------------------------- Spark (Phase 5) -------------------------
+  spark-master:
+    <<: *spark-common
+    container_name: spark-master
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master",
+              "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    depends_on:
+      iceberg-rest: {condition: service_started}
+    ports:
+      - "8090:8080"                 # Spark master UI -> http://localhost:8090
+      - "4040:4040"                 # UI of the running job (driver runs here) -> http://localhost:4040
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/json/')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  spark-worker1:
+    <<: *spark-common
+    container_name: spark-worker1
+    hostname: spark-worker1
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "--host", "spark-worker1",
+              "--cores", "2", "--memory", "1536m", "--webui-port", "8081", "spark://spark-master:7077"]
+    depends_on:
+      spark-master: {condition: service_healthy}
+    ports:
+      - "8091:8081"
+
+  spark-worker2:
+    <<: *spark-common
+    container_name: spark-worker2
+    hostname: spark-worker2
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "--host", "spark-worker2",
+              "--cores", "2", "--memory", "1536m", "--webui-port", "8081", "spark://spark-master:7077"]
+    depends_on:
+      spark-master: {condition: service_healthy}
+    ports:
+      - "8092:8081"
+
+  # ------------------------- Trino + dbt (Phase 6) -------------------------
+  trino:
+    image: trinodb/trino:${TRINO_VERSION}
+    container_name: trino
+    hostname: trino
+    environment:
+      TRINO_S3_KEY: ${MINIO_TRINO_USER}           # least-privilege account (warehouse bucket only)
+      TRINO_S3_SECRET: ${MINIO_TRINO_PASSWORD}
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+      - ./trino/queries:/queries:ro
+    ports:
+      - "8088:8080"                 # Trino web UI -> http://localhost:8088 (any user name)
+    mem_limit: 3g                   # the image's JVM takes 80 % of the container memory -> ~2.4 GB heap
+    depends_on:
+      iceberg-rest: {condition: service_started}
+      minio-lb: {condition: service_healthy}
+    restart: unless-stopped
+    networks: [lakehouse-net]
+    # health check: built into the official image (/usr/lib/trino/bin/health-check)
+
+  dbt:
+    build:
+      context: ./dbt
+      args:
+        DBT_TRINO_VERSION: ${DBT_TRINO_VERSION}
+    image: csc5355-lakehouse-dbt:${DBT_TRINO_VERSION}
+    container_name: dbt
+    profiles: ["tools"]             # not a server: run with  docker compose run --rm dbt <command>
+    volumes:
+      - ./dbt:/usr/app
+    ports:
+      - "8580:8580"                 # dbt docs serve (lineage graph) -> http://localhost:8580
+    depends_on:
+      trino: {condition: service_healthy}
+    networks: [lakehouse-net]
+
+  generator:
+    build: ./data-generator
+    container_name: data-generator
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      # all nodes listed: libpq connects to whichever one is writable (client-side failover)
+      PGHOST: pg-primary,pg-replica1,pg-replica2
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB}
+      PGUSER: shop_app
+      PGPASSWORD: shop_app_pw
+      GEN_RATE: ${GEN_RATE}
+      GEN_BACKFILL_MONTHS: ${GEN_BACKFILL_MONTHS}
+      GEN_ORDERS_PER_DAY: ${GEN_ORDERS_PER_DAY}
+      GEN_CUSTOMERS: ${GEN_CUSTOMERS}
+    command: ["stream"]
+    restart: unless-stopped         # after a failover, restart and reconnect to the new primary
+    profiles: ["workload"]          # started explicitly, not by a plain `up`
+    networks: [lakehouse-net]

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+dbt/target/
+dbt/logs/
+airflow/logs/
+*.log
+dbt/dbt_packages/
+dbt/target/
+trino/queries/_adhoc.sql
+
+# local configuration (copy of .env.example); never committed
+.env

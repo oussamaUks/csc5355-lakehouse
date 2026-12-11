@@ -1,0 +1,26 @@
+name: atlasshop
+version: "1.0.0"
+config-version: 2
+profile: atlasshop
+
+model-paths: ["models"]
+test-paths: ["tests"]
+target-path: target
+clean-targets: ["target", "dbt_packages"]
+
+vars:
+  # an order counts as revenue once it is paid (paid -> shipped -> delivered); pending/cancelled do not
+  revenue_statuses: ["paid", "shipped", "delivered"]
+
+models:
+  atlasshop:
+    # CREATE OR REPLACE TABLE: atomic swap, and every dbt run becomes a new Iceberg snapshot of the
+    # same table -> Gold keeps its history (time travel between dbt runs)
+    +on_table_exists: replace
+    staging:
+      +materialized: ephemeral     # inlined as CTEs, nothing stored
+    marts:
+      +materialized: table
+
+flags:
+  require_certificate_validation: true   # new dbt-trino behaviour (Trino is plain http here, no certificate involved)

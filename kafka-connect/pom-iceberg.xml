@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Dependency list of the Apache Iceberg sink plugin. The Iceberg project does not publish a ready-made
+     plugin zip on Maven Central, so the Dockerfile resolves these artifacts (+ transitive dependencies)
+     with "mvn dependency:copy-dependencies" into one plugin folder. Same artifact set as Cloudera's
+     documented Strimzi build (iceberg-kafka-connect, iceberg-parquet, hadoop-common, iceberg-aws(-bundle)). -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>csc5355.lakehouse</groupId>
+  <artifactId>iceberg-sink-plugin</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <properties>
+    <iceberg.version>1.10.0</iceberg.version>
+    <hadoop.version>3.4.1</hadoop.version>
+  </properties>
+  <dependencies>
+    <dependency><groupId>org.apache.iceberg</groupId><artifactId>iceberg-kafka-connect</artifactId><version>${iceberg.version}</version></dependency>
+    <dependency><groupId>org.apache.iceberg</groupId><artifactId>iceberg-kafka-connect-transforms</artifactId><version>${iceberg.version}</version></dependency>
+    <dependency><groupId>org.apache.iceberg</groupId><artifactId>iceberg-parquet</artifactId><version>${iceberg.version}</version></dependency>
+    <dependency><groupId>org.apache.iceberg</groupId><artifactId>iceberg-aws</artifactId><version>${iceberg.version}</version></dependency>
+    <dependency><groupId>org.apache.iceberg</groupId><artifactId>iceberg-aws-bundle</artifactId><version>${iceberg.version}</version></dependency>
+    <dependency><groupId>org.apache.hadoop</groupId><artifactId>hadoop-common</artifactId><version>${hadoop.version}</version></dependency>
+  </dependencies>
+</project>
