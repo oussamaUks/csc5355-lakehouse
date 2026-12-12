@@ -25,6 +25,8 @@ volumes:
   minio3-data2:
   airflow-logs:
   airflow-state:
+  prometheus-data:
+  grafana-data:
 
 # ---------------------------------------------------------------------
 # Settings shared by the 3 Spark containers (standalone cluster, Phase 5)
@@ -539,6 +541,73 @@ services:
       timeout: 10s
       retries: 10
       start_period: 120s
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  # ------------------------- Observability (Phase 8) -------------------------
+  lakehouse-exporter:
+    build: ./monitoring/exporter
+    image: csc5355-lakehouse-exporter:1.0
+    container_name: lakehouse-exporter
+    environment:
+      MONITOR_PASSWORD: ${MONITOR_PASSWORD}         # read-only pg_monitor role
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD}   # reads dag_run / task_instance
+    ports:
+      - "9500:9500"                 # raw metrics -> http://localhost:9500/metrics
+    mem_limit: 128m
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:${KAFKA_EXPORTER_VERSION}
+    container_name: kafka-exporter
+    command: ["--kafka.server=kafka1:19092", "--kafka.server=kafka2:19092", "--kafka.server=kafka3:19092"]
+    depends_on:
+      kafka1: {condition: service_healthy}
+    mem_limit: 128m
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  prometheus:
+    image: prom/prometheus:${PROMETHEUS_VERSION}
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=3d   # laptop budget; enough for the report and the video
+      - --web.enable-lifecycle             # POST /-/reload after editing the rules
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"                 # Prometheus UI / alerts -> http://localhost:9090/alerts
+    mem_limit: 512m
+    depends_on:
+      lakehouse-exporter: {condition: service_started}
+      kafka-exporter: {condition: service_started}
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION}
+    container_name: grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/lakehouse.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"                 # Grafana -> http://localhost:3000 (admin / GRAFANA_ADMIN_PASSWORD)
+    mem_limit: 384m
+    depends_on:
+      prometheus: {condition: service_started}
     restart: unless-stopped
     networks: [lakehouse-net]
 

@@ -1,0 +1,33 @@
+# Prometheus (Phase 8) - scrapes every 15 s, keeps 3 days (laptop RAM/disk budget)
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    platform: atlasshop-lakehouse
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs: [{targets: ["localhost:9090"]}]
+
+  # pipeline-level metrics: PostgreSQL roles/lag/slots, Kafka Connect, Spark, Iceberg, Airflow
+  - job_name: lakehouse
+    static_configs: [{targets: ["lakehouse-exporter:9500"]}]
+
+  # Kafka: brokers, topic offsets (throughput), consumer-group lag of the Iceberg sink, ISR
+  - job_name: kafka
+    static_configs: [{targets: ["kafka-exporter:9308"]}]
+
+  # MinIO native metrics (MINIO_PROMETHEUS_AUTH_TYPE=public): cluster health/capacity + buckets
+  - job_name: minio-cluster
+    metrics_path: /minio/v2/metrics/cluster
+    static_configs: [{targets: ["minio1:9000"]}]
+  - job_name: minio-bucket
+    metrics_path: /minio/v2/metrics/bucket
+    scrape_interval: 60s
+    static_configs: [{targets: ["minio1:9000"]}]
+  - job_name: minio-node
+    metrics_path: /minio/v2/metrics/node
+    static_configs: [{targets: ["minio1:9000", "minio2:9000", "minio3:9000"]}]

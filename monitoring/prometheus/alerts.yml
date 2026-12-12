@@ -1,0 +1,82 @@
+# Alert rules (Phase 8). Without Alertmanager they show as pending/firing in Prometheus
+# (http://localhost:9090/alerts) and on the Grafana dashboard ("Firing alerts" panel).
+groups:
+  - name: availability
+    rules:
+      - alert: PostgresNodeDown
+        expr: lakehouse_pg_up == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations: {summary: "PostgreSQL node {{ $labels.node }} is down"}
+      - alert: PostgresNoSinglePrimary
+        expr: sum(lakehouse_pg_is_primary) != 1
+        for: 30s
+        labels: {severity: critical}
+        annotations: {summary: "{{ $value }} read-write primaries (expected exactly 1) - failover needed or split brain"}
+      - alert: KafkaBrokerDown
+        expr: kafka_brokers < 3
+        for: 30s
+        labels: {severity: critical}
+        annotations: {summary: "only {{ $value }} of 3 Kafka brokers in the cluster"}
+      - alert: KafkaUnderReplicatedPartitions
+        expr: sum(kafka_topic_partition_under_replicated_partition) > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $value }} under-replicated partitions"}
+      - alert: ConnectorNotRunning
+        expr: lakehouse_connector_up == 0 or lakehouse_connector_tasks_running < lakehouse_connector_tasks_total
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "Kafka Connect connector {{ $labels.connector }} or one of its tasks is not RUNNING"}
+      - alert: MinioDriveOffline
+        expr: minio_cluster_drive_offline_total > 0
+        for: 30s
+        labels: {severity: critical}
+        annotations: {summary: "{{ $value }} MinIO drive(s) offline (EC:3 tolerates 3)"}
+      - alert: SparkWorkersMissing
+        expr: lakehouse_spark_workers_alive < 2
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $value }} of 2 Spark workers alive"}
+      - alert: ExporterSourceDown
+        expr: lakehouse_source_up == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "lakehouse-exporter cannot read source {{ $labels.source }}"}
+
+  - name: pipeline
+    rules:
+      - alert: ReplicationLagHigh
+        expr: lakehouse_pg_replication_lag_bytes{client!="Debezium Streaming"} > 64 * 1024 * 1024
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "standby {{ $labels.client }} is {{ $value | humanize1024 }}B behind the primary"}
+      - alert: DebeziumSlotLagHigh
+        expr: lakehouse_pg_slot_lag_bytes{slot="debezium_slot"} > 256 * 1024 * 1024
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "CDC slot retains {{ $value | humanize1024 }}B of WAL - Debezium is falling behind"}
+      - alert: SinkConsumerLagHigh
+        expr: sum(kafka_consumergroup_lag{consumergroup="connect-iceberg-bronze-sink"}) > 50000
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Iceberg sink is {{ $value }} events behind Kafka"}
+      - alert: AirflowDagFailed
+        expr: lakehouse_airflow_last_run_success == 0
+        labels: {severity: warning}
+        annotations: {summary: "last run of {{ $labels.dag_id }} failed"}
+      - alert: SilverStale
+        expr: max(lakehouse_silver_freshness_seconds) > 1800
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Silver not refreshed for {{ $value | humanizeDuration }} (expected every 15 min)"}
+      - alert: GoldStale
+        expr: lakehouse_gold_freshness_seconds > 2400
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Gold not rebuilt for {{ $value | humanizeDuration }}"}
+      - alert: BronzeSmallFiles
+        expr: lakehouse_iceberg_data_files{layer="bronze"} > 1500
+        for: 10m
+        labels: {severity: info}
+        annotations: {summary: "bronze.{{ $labels.table }} has {{ $value }} data files - compaction overdue"}
