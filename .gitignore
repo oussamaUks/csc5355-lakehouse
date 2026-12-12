@@ -11,3 +11,6 @@ trino/queries/_adhoc.sql
 
 # local configuration (copy of .env.example); never committed
 .env
+
+# rendered diagrams are kept (used in the report); throw-away Graphviz source file is not
+docs/architecture/architecture

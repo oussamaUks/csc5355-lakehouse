@@ -2,7 +2,7 @@
 
 End-to-end data platform: **PostgreSQL (CDC) → Debezium → Kafka → Iceberg Kafka Sink → Apache Iceberg on MinIO (Parquet) → Bronze/Silver/Gold (Spark + dbt) → Trino**, orchestrated by **Airflow**.
 
-> Status: **Phase 6** - Trino serves SQL on the lakehouse; dbt builds the Gold layer (facts, dimensions, KPIs) with tests; Iceberg time travel.
+> Status: **Phase 7** - Airflow orchestrates the lakehouse: Bronze->Silver every 15 min, Silver->Gold on every Silver update (data-aware), nightly maintenance.
 
 ## Repository layout
 
@@ -70,6 +70,26 @@ docker exec -it pg-primary psql -U postgres -d atlasshop
 atlasshop=# \dt+ shop.*
 atlasshop=# SELECT * FROM pg_publication_tables;
 ```
+
+## Orchestration with Airflow (Phase 7)
+
+```powershell
+.\scripts\airflow_init_db.ps1                     # once: metadata database in the PostgreSQL cluster
+docker compose build airflow                       # Airflow 3.4.1 + Docker SDK
+docker compose up -d docker-proxy dbt-worker airflow
+.\scripts\airflow_status.ps1                       # containers, admin password, DAGs, pool, last runs
+.\scripts\airflow_run.ps1 lakehouse_bronze_to_silver   # run now and follow it (Gold follows automatically)
+.\scripts\airflow_run.ps1 lakehouse_maintenance
+```
+
+| DAG | Schedule | Tasks |
+|---|---|---|
+| `lakehouse_bronze_to_silver` | every 15 min | `preflight` (connectors RUNNING, self-healing restart, Spark, catalog) -> `silver_merge` (pool `spark_cluster`, outlet: Silver asset) |
+| `lakehouse_silver_to_gold` | **on the Silver asset** (data-aware) | `dbt_source_tests` (gate) -> `dbt_run` -> `dbt_test` -> `publish_kpis` (outlet: Gold asset) |
+| `lakehouse_maintenance` | daily 03:17 UTC | `maintain_bronze` -> `maintain_silver` -> `maintain_gold` (compaction, manifests, snapshot expiry) |
+
+Airflow runs each step inside the container that owns the runtime (`spark-master`, `dbt-worker`, `trino`)
+through `docker-proxy`, which only allows container inspect + exec. UI: http://localhost:8080 (user `admin`).
 
 ## First start on a new machine
 

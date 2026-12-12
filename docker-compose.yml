@@ -23,6 +23,8 @@ volumes:
   minio2-data2:
   minio3-data1:
   minio3-data2:
+  airflow-logs:
+  airflow-state:
 
 # ---------------------------------------------------------------------
 # Settings shared by the 3 Spark containers (standalone cluster, Phase 5)
@@ -464,6 +466,80 @@ services:
       - "8580:8580"                 # dbt docs serve (lineage graph) -> http://localhost:8580
     depends_on:
       trino: {condition: service_healthy}
+    networks: [lakehouse-net]
+
+  # ------------------------- Orchestration (Phase 7) -------------------------
+  # Restricted Docker API for Airflow: only "inspect a container" and "exec in a container"
+  # are allowed (no images, volumes, networks, swarm, secrets, system). The real socket is
+  # never mounted into Airflow itself.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:${DOCKER_PROXY_VERSION}
+    container_name: docker-proxy
+    environment:
+      CONTAINERS: 1      # GET /containers/... (+ POST /containers/{id}/exec with POST=1)
+      EXEC: 1            # POST /exec/{id}/start, GET /exec/{id}/json
+      POST: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  # long-running dbt container: Airflow runs `dbt ...` inside it (same image as the dbt tool)
+  dbt-worker:
+    image: csc5355-lakehouse-dbt:${DBT_TRINO_VERSION}
+    container_name: dbt-worker
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./dbt:/usr/app
+    depends_on:
+      trino: {condition: service_healthy}
+    restart: unless-stopped
+    networks: [lakehouse-net]
+
+  airflow:
+    build:
+      context: ./airflow
+      args:
+        AIRFLOW_VERSION: ${AIRFLOW_VERSION}
+    image: csc5355-lakehouse-airflow:${AIRFLOW_VERSION}
+    container_name: airflow
+    hostname: airflow
+    # create the "spark_cluster" pool (1 slot = one Spark job at a time), then start every component
+    command: ["bash", "-c", "airflow db migrate && airflow pools set spark_cluster 1 'Spark standalone cluster - one job at a time' && exec airflow standalone"]
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "4"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+      # metadata DB in the replicated PostgreSQL cluster; libpq tries the hosts in order and keeps
+      # the read-write one -> Airflow follows a PostgreSQL failover
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@/airflow?host=pg-primary,pg-replica1,pg-replica2&target_session_attrs=read-write
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/state/passwords.json
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+      AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY}
+      AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "30"
+      DOCKER_HOST: tcp://docker-proxy:2375
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - airflow-logs:/opt/airflow/logs
+      - airflow-state:/opt/airflow/state
+    ports:
+      - "8080:8080"                 # Airflow UI -> http://localhost:8080 (user admin, see airflow_status.ps1)
+    mem_limit: 2560m
+    depends_on:
+      pg-primary: {condition: service_healthy}
+      docker-proxy: {condition: service_started}
+      dbt-worker: {condition: service_started}
+      spark-master: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "-s", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+    restart: unless-stopped
     networks: [lakehouse-net]
 
   generator:
