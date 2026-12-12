@@ -2,7 +2,7 @@
 
 End-to-end data platform: **PostgreSQL (CDC) → Debezium → Kafka → Iceberg Kafka Sink → Apache Iceberg on MinIO (Parquet) → Bronze/Silver/Gold (Spark + dbt) → Trino**, orchestrated by **Airflow**.
 
-> Status: **Phase 8** - Prometheus + Grafana observe the whole platform (availability, CDC lag, replication, freshness, Airflow) with alert rules.
+> Status: **Phase 9** - all components built, orchestrated and monitored; one end-to-end test (`scripts/e2e_test.ps1`) proves INSERT, UPDATE and DELETE travel from PostgreSQL to Gold with the right values.
 
 ## Repository layout
 
@@ -14,14 +14,14 @@ End-to-end data platform: **PostgreSQL (CDC) → Debezium → Kafka → Iceberg 
 │   ├── init/                 # schema, CDC publication & roles, seed data (auto-run on first start)
 │   └── replica/              # (Phase 1) streaming-replica bootstrap
 ├── data-generator/           # Python workload generator (backfill + live stream)
-├── kafka/  kafka-connect/    # (Phases 2–3) brokers, Debezium + Iceberg sink connector configs
-├── minio/  iceberg-catalog/  # (Phases 4–5) object storage + REST catalog
-├── spark/jobs/               # (Phase 6) Bronze→Silver MERGE, maintenance
-├── trino/catalog/  dbt/      # (Phase 7) query engine + analytics models
-├── airflow/dags/             # (Phase 8) orchestration
-├── tests/                    # unit + integration tests
-├── scripts/                  # smoke tests / helpers
-└── docs/                     # team, requirements, design decisions (report material)
+├── kafka/  kafka-connect/    # (Phases 2, 4) brokers, Debezium + Iceberg sink connector configs
+├── minio/  iceberg-catalog/  # (Phase 3) object storage + REST catalog
+├── spark/jobs/               # (Phase 5) Bronze→Silver MERGE, maintenance
+├── trino/  dbt/              # (Phase 6) query engine, saved queries, Gold models + tests
+├── airflow/dags/             # (Phase 7) orchestration
+├── monitoring/               # (Phase 8) Prometheus, alert rules, Grafana, custom exporter
+├── scripts/                  # status, failover, verification and end-to-end test scripts (Phase 9: e2e_test.ps1)
+└── docs/                     # team, requirements, design decisions, test matrix, e2e reports, architecture
 ```
 
 ## Prerequisites
@@ -70,6 +70,27 @@ docker exec -it pg-primary psql -U postgres -d atlasshop
 atlasshop=# \dt+ shop.*
 atlasshop=# SELECT * FROM pg_publication_tables;
 ```
+
+## End-to-end test (Phase 9)
+
+One script proves the whole chain on the **live** system (the generator keeps writing):
+
+```powershell
+.\scripts\e2e_test.ps1                  # ~5-8 min, triggers the Silver DAG as soon as Bronze has the data
+.\scripts\e2e_test.ps1 -WaitForSchedule # no manual trigger: rides the normal */15 schedule
+.\scripts\e2e_test.ps1 -KeepData        # keep the test rows (default: deleted at the end)
+```
+
+| Round | Change in PostgreSQL (one transaction) | Checked in |
+|---|---|---|
+| 1 | INSERT 1 customer, order A (`paid`, 2 items, 1 payment), order B (`pending`, 1 item) | Kafka event, Bronze change events, Silver rows and values, Gold `fct_orders` + `dim_customers` |
+| 2 | UPDATE A -> `delivered`, rename the customer, DELETE B (cascade to its items) | Bronze keeps the history `I -> U` / `I -> D`, Silver applies the update and the delete, Gold rebuilt (B gone, LTV and name updated) |
+| end | Gold **time travel** to the version written after round 1 | A is still `paid`, B still exists |
+
+Each hop is timed from the COMMIT (PostgreSQL -> Kafka -> Bronze -> Silver -> Gold) and the Airflow runs that
+carried the change are read from the Airflow DB. Output: PASS/FAIL per check, exit code 0/1, and a Markdown
+report in `docs/e2e/e2e_<date>.md`. The full list of tests of the project (failovers, exactly-once, alerting...)
+is in [`docs/03_test_matrix.md`](docs/03_test_matrix.md).
 
 ## Observability with Prometheus + Grafana (Phase 8)
 
