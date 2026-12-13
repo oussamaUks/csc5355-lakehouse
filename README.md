@@ -1,307 +1,390 @@
-# CSC5355 – CDC Lakehouse Data Platform (AtlasShop)
+<div align="center">
 
-End-to-end data platform: **PostgreSQL (CDC) → Debezium → Kafka → Iceberg Kafka Sink → Apache Iceberg on MinIO (Parquet) → Bronze/Silver/Gold (Spark + dbt) → Trino**, orchestrated by **Airflow**.
+# AtlasShop CDC Lakehouse
 
-> Status: **Phase 9** - all components built, orchestrated and monitored; one end-to-end test (`scripts/e2e_test.ps1`) proves INSERT, UPDATE and DELETE travel from PostgreSQL to Gold with the right values.
+**A change-data-capture data platform: PostgreSQL → Debezium → Kafka → Apache Iceberg on MinIO → Bronze / Silver / Gold**
 
-## Repository layout
+CSC5355 · Data Intensive and Applications · Al Akhawayn University in Ifrane · Final project
 
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-336791?logo=postgresql&logoColor=white)
+![Kafka](https://img.shields.io/badge/Kafka-3.9_KRaft-231F20?logo=apachekafka&logoColor=white)
+![Debezium](https://img.shields.io/badge/Debezium-3.0-91D443)
+![Iceberg](https://img.shields.io/badge/Apache_Iceberg-1.10-4E8EE9)
+![MinIO](https://img.shields.io/badge/MinIO-3_nodes_EC:3-C72E49?logo=minio&logoColor=white)
+![Spark](https://img.shields.io/badge/Spark-3.5-E25A1C?logo=apachespark&logoColor=white)
+![Trino](https://img.shields.io/badge/Trino-484-DD00A1?logo=trino&logoColor=white)
+![dbt](https://img.shields.io/badge/dbt-1.10-FF694B?logo=dbt&logoColor=white)
+![Airflow](https://img.shields.io/badge/Airflow-3.4-017CEE?logo=apacheairflow&logoColor=white)
+![Grafana](https://img.shields.io/badge/Prometheus_+_Grafana-observability-F46800?logo=grafana&logoColor=white)
+
+**[📄 Report (PDF)](docs/report/CSC5355_AtlasShop_CDC_Lakehouse_Report.pdf)** ·
+**[🎬 Demo video](VIDEO_LINK)** ·
+**[🧭 Runbook](docs/04_runbook.md)** ·
+**[🧠 75 design decisions](docs/02_design_decisions.md)** ·
+**[✅ Test matrix](docs/03_test_matrix.md)**
+
+</div>
+
+---
+
+Every INSERT, UPDATE and DELETE made in a replicated PostgreSQL database is captured from the write-ahead log,
+streamed through a three-broker Kafka cluster and committed **exactly once** into Apache Iceberg tables on a
+three-node MinIO cluster. Spark turns this change log into a clean current-state **Silver** layer, dbt on Trino builds
+an analytics-ready **Gold** star schema, Airflow runs everything, and Prometheus + Grafana watch it.
+The whole platform (27 containers) starts from **one `docker compose` file**.
+
+<div align="center">
+
+| ⚡ End-to-end latency | ✅ Exactly-once | 🛡️ Single-node failures survived | 🧪 End-to-end test |
+|:---:|:---:|:---:|:---:|
+| **113 s** from COMMIT to Gold | **2,086,848** events verified | DB primary · Kafka broker · MinIO node · Connect worker | **20 / 20** checks passed |
+
+</div>
+
+## Contents
+
+- [Architecture](#architecture)
+- [How data flows](#how-data-flows)
+- [Course concepts and where we implemented them](#course-concepts-and-where-we-implemented-them)
+- [Repository structure](#repository-structure)
+- [Getting started](#getting-started)
+- [Web interfaces](#web-interfaces)
+- [Tour of the platform (with screenshots)](#tour-of-the-platform)
+- [Testing and results](#testing-and-results)
+- [Limitations](#limitations)
+- [Documentation](#documentation)
+- [Team](#team)
+
+## Architecture
+
+![Architecture of the AtlasShop CDC lakehouse](docs/architecture/architecture.png)
+
+The red path is the change stream (from the PostgreSQL WAL to Bronze), the blue path is derived data
+(Bronze → Silver → Gold). Everything runs on one Docker network, `lakehouse-net`.
+
+| Layer | Technology | Replication / fault tolerance | Partitioning |
+|---|---|---|---|
+| Source OLTP | PostgreSQL 17, 1 primary + 2 hot standbys | async streaming, 1 slot per replica, PG17 failover slot for CDC, `pg_rewind` rejoin | monthly RANGE on `order_ts` |
+| Change capture | Debezium 3.0 (`pgoutput`) on 2 Kafka Connect workers | tasks move to the surviving worker | – |
+| Streaming | Kafka 3.9, 3 KRaft nodes | RF 3, `min.insync.replicas=2`, `acks=all`, no unclean election | 6 partitions per topic, key = primary key |
+| Lake ingestion | Iceberg Kafka sink 1.10, 3 tasks | exactly-once: data files + offsets in one atomic commit every 60 s | – |
+| Object storage | MinIO, 3 nodes × 2 drives + nginx load balancer | erasure coding EC:3 (survives 1 node down) | objects sharded over 6 drives |
+| Table format | Apache Iceberg v2 (Parquet + ZSTD), REST catalog on PostgreSQL | catalog inherits PostgreSQL replication | hidden `months(order_ts)` |
+| Processing | Spark 3.5 standalone (2 workers) | idempotent MERGE, Airflow retries | – |
+| Analytics | Trino 484 + dbt 1.10 (7 models, 25 tests) | quality gate before every Gold build | Gold facts by month |
+| Orchestration | Airflow 3.4 (3 DAGs, data-aware scheduling) | metadata DB in the replicated cluster | – |
+| Observability | Prometheus 3, Grafana 13, custom exporter | 15 alert rules | – |
+
+## How data flows
+
+```mermaid
+flowchart LR
+    G([data generator<br/>5 tx/s]) --> P[(PostgreSQL 17<br/>primary + 2 replicas)]
+    P -- WAL / pgoutput --> D[Debezium<br/>Kafka Connect x2]
+    D --> K[[Kafka x3<br/>RF 3 · 6 partitions]]
+    K --> S[Iceberg sink<br/>commit every 60 s]
+    S --> B[(Bronze<br/>change log)]
+    B -- Spark MERGE<br/>every 15 min --> SV[(Silver<br/>current state)]
+    SV -- dbt on Trino<br/>asset-triggered --> GD[(Gold<br/>star schema)]
+    GD --> T{{Trino SQL<br/>+ time travel}}
+    subgraph lake [MinIO x3 · Iceberg tables]
+      B
+      SV
+      GD
+    end
 ```
-.
-├── docker-compose.yml        # all services, one network: lakehouse-net
-├── .env / .env.example       # pinned versions + credentials
-├── postgres/
-│   ├── init/                 # schema, CDC publication & roles, seed data (auto-run on first start)
-│   └── replica/              # (Phase 1) streaming-replica bootstrap
-├── data-generator/           # Python workload generator (backfill + live stream)
-├── kafka/  kafka-connect/    # (Phases 2, 4) brokers, Debezium + Iceberg sink connector configs
-├── minio/  iceberg-catalog/  # (Phase 3) object storage + REST catalog
-├── spark/jobs/               # (Phase 5) Bronze→Silver MERGE, maintenance
-├── trino/  dbt/              # (Phase 6) query engine, saved queries, Gold models + tests
-├── airflow/dags/             # (Phase 7) orchestration
-├── monitoring/               # (Phase 8) Prometheus, alert rules, Grafana, custom exporter
-├── scripts/                  # status, failover, verification and end-to-end test scripts (Phase 9: e2e_test.ps1)
-└── docs/                     # team, requirements, design decisions, test matrix, e2e reports, architecture
-```
 
-## Prerequisites
+| Layer | What it holds | Written by |
+|---|---|---|
+| **Bronze** `bronze.*` | append-only change log: every insert, update and delete, plus `_cdc` (op, Kafka offset, timestamp) | Iceberg Kafka sink |
+| **Silver** `silver.*` | current state of each table, one row per key, deletes applied, typed timestamps | `spark/jobs/silver_merge.py` |
+| **Gold** `gold.*` | `fct_orders`, `dim_customers`, `dim_products`, daily / monthly / region-segment / payment aggregates | dbt models in `dbt/models/marts` |
 
-| Item | Minimum |
+## Course concepts and where we implemented them
+
+| Concept (textbook chapter) | Where to see it |
 |---|---|
-| OS | Linux, macOS, or Windows 11 + WSL2 |
-| Docker Engine / Desktop | 24+ with Compose v2 (`docker compose version`) |
-| RAM allocated to Docker | **16 GB** recommended for the full stack (Phase 0 alone: 1 GB) |
-| Disk | 20 GB free |
-| Free ports | 5432-5434 (Postgres), 29092-29094 (Kafka), 8085 (Kafka UI), 9000-9001 (MinIO), 8181 (Iceberg catalog), 18083-18084 (Kafka Connect); later 9092-9094, 8083, 9000-9001, 8181, 8080, 8088, 8081 |
+| Replication, leader failover (Ch. 5) | [`pg_failover.ps1`](scripts/pg_failover.ps1), [`pg_rejoin.ps1`](scripts/pg_rejoin.ps1), multi-host libpq in the generator |
+| Partitioning (Ch. 6) | monthly partitions in [`postgres/init`](postgres/init), keyed Kafka topics, Iceberg `months(order_ts)` |
+| Column-oriented storage, compaction (Ch. 3) | Parquet + ZSTD, [`lake_maintenance.py`](spark/jobs/lake_maintenance.py) |
+| Encoding and evolution (Ch. 4) | JSON with schema in Kafka, sink schema evolution, Parquet in the lake |
+| Atomic commit, exactly-once (Ch. 7, 11) | sink commit of files + offsets, [`cdc_verify.ps1`](scripts/cdc_verify.ps1) |
+| Consensus (Ch. 9) | Kafka KRaft (Raft quorum of 3 controllers) |
+| Erasure coding vs replication | MinIO EC:3, [`minio_failover.ps1`](scripts/minio_failover.ps1) |
+| Change data capture, event sourcing (Ch. 11) | Debezium + Bronze change log |
+| Batch processing, idempotence (Ch. 10, 12) | incremental idempotent [`silver_merge.py`](spark/jobs/silver_merge.py) |
+| Data-aware orchestration | Airflow assets in [`airflow/dags`](airflow/dags) |
 
-## Quick start (Phases 0–1) – Windows PowerShell
+## Repository structure
+
+```
+csc5355-lakehouse/
+├── docker-compose.yml          # all 27 services on one network (lakehouse-net)
+├── .env.example                # pinned versions + dev credentials (copy to .env)
+├── postgres/                   # schema, partitions, roles, CDC publication, replica bootstrap
+├── data-generator/             # Python workload: 12-month backfill + live stream
+├── kafka/                      # broker configuration
+├── kafka-connect/              # Connect image (Debezium + Iceberg sink) and connector configs
+├── minio/                      # nginx load balancer, least-privilege policy
+├── iceberg-catalog/            # REST catalog configuration
+├── spark/jobs/                 # silver_merge.py, lake_maintenance.py, bronze_inspect.py
+├── trino/                      # catalog + saved analytics queries
+├── dbt/                        # Gold models, macros, data tests
+├── airflow/dags/               # bronze_to_silver, silver_to_gold, maintenance
+├── monitoring/                 # Prometheus, 15 alert rules, Grafana dashboard, custom exporter
+├── scripts/                    # status, failover, verification and end-to-end test scripts (PowerShell)
+└── docs/
+    ├── report/                 # final report (PDF)
+    ├── architecture/           # architecture diagram (+ the Python source of the diagram)
+    ├── images/                 # screenshots used in this README
+    ├── e2e/                    # reports written by e2e_test.ps1
+    ├── 01_project_definition.md
+    ├── 02_design_decisions.md  # 75 decisions with alternatives and trade-offs
+    ├── 03_test_matrix.md       # every test and its result
+    └── 04_runbook.md           # every component, step by step
+```
+
+## Getting started
+
+### Prerequisites
+
+| Item | Requirement |
+|---|---|
+| OS | Windows 11 with WSL2 (scripts are PowerShell 5.1); Linux/macOS work for the compose stack |
+| Docker Desktop | Compose v2, **26 GB of memory** for the full stack (`.wslconfig`: `memory=26GB`) |
+| Disk | 30 GB free |
+| Free ports | 5432-5434, 29092-29094, 8085, 9000-9001, 8181, 18083-18084, 8088, 8090-8092, 8080, 9090, 3000, 9500 |
+
+### First start on a new machine
 
 ```powershell
-# 0. (first time only) allow local scripts to run
-Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+git clone https://github.com/oussamaUks/csc5355-lakehouse.git
+cd csc5355-lakehouse
+copy .env.example .env                                   # dev defaults; .env is git-ignored
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned      # once, to allow the scripts
 
-# 1. Start primary + 2 replicas (init scripts create schema, partitions, roles, publication, slots)
+# 1. Source database + 12 months of history (~10-15 min)
 docker compose up -d pg-primary pg-replica1 pg-replica2
-docker compose ps                       # all three should become "healthy"
-
-# 2. Load 12 months of historical data (one-off, ~10–15 min)
 docker compose --profile workload run --rm generator backfill
 
-# 3. Start the live workload (inserts / updates / deletes at GEN_RATE tx/s)
+# 2. Kafka + object storage + catalog
+docker compose up -d kafka1 kafka2 kafka3 kafka-ui minio1 minio2 minio3 minio-lb
+.\scripts\minio_service_users.ps1                        # least-privilege MinIO accounts
+docker compose up -d iceberg-rest
+.\scripts\iceberg_init.ps1                               # bucket + bronze/silver/gold namespaces
+
+# 3. CDC: Kafka Connect, Debezium source, Iceberg sink, then the live workload
+docker compose build connect1 connect2
+docker compose up -d connect1 connect2
+.\scripts\connect_register.ps1
 docker compose --profile workload up -d generator
-docker logs -f data-generator           # Ctrl+C to detach
 
-# 4. Check roles + replication
-.\scripts\pg_status.ps1
-
-# 5. Failover demo (kills the primary, promotes replica1)
-.\scripts\pg_failover.ps1
-```
-
-> Init scripts only run on an **empty** volume. After changing anything in `postgres/init/`, reset with
-> `docker compose --profile workload down -v`.
-
-Stop the workload with `docker compose --profile workload stop generator`.
-Reset everything (deletes the data): `docker compose --profile workload down -v`.
-
-### Connect manually
-```bash
-docker exec -it pg-primary psql -U postgres -d atlasshop
-atlasshop=# \dt+ shop.*
-atlasshop=# SELECT * FROM pg_publication_tables;
-```
-
-## End-to-end test (Phase 9)
-
-One script proves the whole chain on the **live** system (the generator keeps writing):
-
-```powershell
-.\scripts\e2e_test.ps1                  # ~5-8 min, triggers the Silver DAG as soon as Bronze has the data
-.\scripts\e2e_test.ps1 -WaitForSchedule # no manual trigger: rides the normal */15 schedule
-.\scripts\e2e_test.ps1 -KeepData        # keep the test rows (default: deleted at the end)
-```
-
-| Round | Change in PostgreSQL (one transaction) | Checked in |
-|---|---|---|
-| 1 | INSERT 1 customer, order A (`paid`, 2 items, 1 payment), order B (`pending`, 1 item) | Kafka event, Bronze change events, Silver rows and values, Gold `fct_orders` + `dim_customers` |
-| 2 | UPDATE A -> `delivered`, rename the customer, DELETE B (cascade to its items) | Bronze keeps the history `I -> U` / `I -> D`, Silver applies the update and the delete, Gold rebuilt (B gone, LTV and name updated) |
-| end | Gold **time travel** to the version written after round 1 | A is still `paid`, B still exists |
-
-Each hop is timed from the COMMIT (PostgreSQL -> Kafka -> Bronze -> Silver -> Gold) and the Airflow runs that
-carried the change are read from the Airflow DB. Output: PASS/FAIL per check, exit code 0/1, and a Markdown
-report in `docs/e2e/e2e_<date>.md`. The full list of tests of the project (failovers, exactly-once, alerting...)
-is in [`docs/03_test_matrix.md`](docs/03_test_matrix.md).
-
-## Observability with Prometheus + Grafana (Phase 8)
-
-```powershell
-.\scripts\monitoring_init_db.ps1                  # once: read-only PostgreSQL role "monitor"
+# 4. Processing, analytics, orchestration, monitoring
+docker compose build spark-master airflow
+docker compose --profile tools build dbt
+docker compose up -d spark-master spark-worker1 spark-worker2 trino docker-proxy dbt-worker airflow
 docker compose up -d --build lakehouse-exporter kafka-exporter prometheus grafana
-.\scripts\monitoring_status.ps1                   # targets UP, key metrics, alerts
-.\scripts\monitoring_alert_demo.ps1               # stop kafka2 -> KafkaBrokerDown fires -> restart -> resolves
+
+# 5. Check everything, then prove the whole chain
+.\scripts\monitoring_status.ps1
+.\scripts\airflow_status.ps1                             # also prints the Airflow admin password
+.\scripts\e2e_test.ps1
 ```
 
-| UI | URL |
+After the first start, `docker compose --profile workload up -d` starts everything in the right order, and the
+containers restart by themselves after a reboot. The [runbook](docs/04_runbook.md) details every component.
+
+## Web interfaces
+
+| Service | URL | Login |
+|---|---|---|
+| Grafana dashboard *AtlasShop CDC Lakehouse* | http://localhost:3000 | `admin` / `grafana_admin_pw` |
+| Airflow | http://localhost:8080 | `admin` / printed by `airflow_status.ps1` |
+| Kafka UI (brokers, topics, Connect) | http://localhost:8085 | – |
+| MinIO Console | http://localhost:9001 | `minio_admin` / `minio_admin_pw` |
+| Spark master | http://localhost:8090 | – |
+| Trino | http://localhost:8088 | any user name |
+| Prometheus alerts | http://localhost:9090/alerts | – |
+| Iceberg REST catalog | http://localhost:8181/v1/namespaces | – |
+| Kafka Connect REST | http://localhost:18083/connectors | – |
+
+All credentials are development defaults from `.env.example`.
+
+## Tour of the platform
+
+### 1. PostgreSQL: replication, partitioning, failover
+
+One primary and two hot standbys, streaming with 0 bytes of lag. `orders` and `order_items` are split into
+monthly partitions. `pg_failover.ps1` kills the primary and promotes a replica; `pg_rejoin.ps1` uses `pg_rewind` to
+bring the old primary back as a replica, with no reset.
+
+<p align="center"><img src="docs/images/01_pg_status_replication.png" width="70%" alt="pg_status.ps1: one primary, two replicas, 0 bytes of lag"></p>
+
+<details><summary>Rejoin of a failed primary with <code>pg_rewind</code></summary>
+<p align="center"><img src="docs/images/02_pg_rejoin_pg_rewind.png" width="85%"></p>
+</details>
+
+### 2. Kafka: three brokers without ZooKeeper
+
+Three KRaft nodes form a Raft quorum. Each CDC topic has 6 partitions with 3 replicas, and `acks=all` writes
+need 2 in-sync copies: one broker can fail with no loss, and with two down, writes are refused rather than risked.
+
+<p align="center"><img src="docs/images/03_kafka_ui_brokers.png" width="85%" alt="Kafka UI with three brokers"></p>
+
+<details><summary>Broker failover test: writes continue, no message lost</summary>
+<p align="center"><img src="docs/images/04_kafka_broker_failover.png" width="85%"></p>
+</details>
+
+### 3. MinIO and Iceberg: the lakehouse storage
+
+Three MinIO nodes with six drives and erasure coding EC:3, behind an nginx load balancer. Each service has its
+own MinIO account limited to the `warehouse` bucket. The Iceberg REST catalog keeps its state in PostgreSQL.
+
+<p align="center"><img src="docs/images/05_minio_6_drives_ec3.png" width="75%" alt="MinIO status: 6 drives online"></p>
+
+### 4. CDC: Debezium and the exactly-once Iceberg sink
+
+Debezium publishes one topic per table; the Iceberg sink writes them into Bronze and commits data files and
+Kafka offsets together every 60 seconds. An INSERT reaches Kafka in under a second, and the exactly-once check
+compares every topic with its Bronze table.
+
+<p align="center">
+<img src="docs/images/06_kafka_ui_cdc_topics.png" width="49%" alt="CDC topics in Kafka UI">
+<img src="docs/images/08_cdc_trace_exactly_once.png" width="40%" alt="CDC latency and exactly-once check">
+</p>
+
+The Debezium slot is a PostgreSQL 17 **failover slot**, synchronised to both replicas. When we crash the primary
+during CDC, Debezium continues on the promoted replica **without a new snapshot**, and the exactly-once check still passes.
+
+<details><summary>CDC across a database failover</summary>
+<p align="center">
+<img src="docs/images/07_connect_status_slots.png" width="49%">
+<img src="docs/images/09_cdc_during_pg_failover.png" width="49%">
+</p>
+<p align="center"><img src="docs/images/10_exactly_once_after_failover.png" width="70%"></p>
+</details>
+
+### 5. Spark: Bronze to Silver
+
+An incremental, idempotent `MERGE`: each run reads only the new Bronze snapshots, keeps the last event per key by
+Kafka offset, and applies inserts, updates and deletes. Silver is then compared with PostgreSQL, row by row and by
+checksum.
+
+<p align="center"><img src="docs/images/12_silver_merge_incremental.png" width="65%" alt="Incremental Silver merge summary"></p>
+
+<p align="center">
+<img src="docs/images/13_silver_verify_identical.png" width="45%" alt="Silver identical to PostgreSQL">
+<img src="docs/images/14_minio_silver_month_partitions.png" width="52%" alt="Silver orders stored by month in MinIO">
+</p>
+
+<details><summary>Spark master UI and nightly compaction</summary>
+<p align="center"><img src="docs/images/11_spark_master_ui.png" width="85%"></p>
+<p align="center"><img src="docs/images/21_maintenance_compaction.png" width="75%"></p>
+</details>
+
+### 6. dbt and Trino: Gold layer and analytics
+
+Seven Gold models with 25 data tests, including a reconciliation of Gold revenue against Silver. Trino answers
+analytical questions over different periods and can query any earlier version of a table (time travel).
+
+<p align="center">
+<img src="docs/images/15_dbt_build_pass.png" width="49%" alt="dbt build PASS=32">
+<img src="docs/images/18_dbt_lineage.png" width="49%" alt="dbt lineage graph">
+</p>
+
+<details><summary>Analytics queries and Gold time travel</summary>
+<p align="center"><img src="docs/images/16_trino_analytics_queries.png" width="85%"></p>
+<p align="center"><img src="docs/images/17_gold_time_travel.png" width="85%"></p>
+</details>
+
+### 7. Airflow: orchestration with data-aware scheduling
+
+| DAG | Schedule | What it does |
+|---|---|---|
+| `lakehouse_bronze_to_silver` | every 15 min | preflight (connectors, Spark, catalog; restarts a failed connector task) → Spark merge → updates the Silver asset |
+| `lakehouse_silver_to_gold` | **when the Silver asset changes** | dbt source tests (quality gate) → `dbt run` → Gold tests → publish KPIs |
+| `lakehouse_maintenance` | nightly 03:17 | compaction and snapshot expiry of Bronze, Silver and Gold |
+
+<p align="center"><img src="docs/images/20_airflow_silver_asset.png" width="85%" alt="Airflow Silver asset linking the two pipelines"></p>
+
+<details><summary>Scheduled Silver runs, each followed by an asset-triggered Gold run</summary>
+<p align="center"><img src="docs/images/19_airflow_scheduled_then_asset_triggered.png" width="85%"></p>
+</details>
+
+### 8. Observability: Prometheus and Grafana
+
+A custom exporter publishes pipeline metrics (replication and slot lag, connector state, Iceberg files, Silver and
+Gold freshness, Airflow results). Fifteen alert rules watch both the infrastructure and the freshness of the data.
+
+<p align="center"><img src="docs/images/22_grafana_dashboard.png" width="85%" alt="Grafana dashboard"></p>
+
+<details><summary>Alert demo: a Kafka broker stopped, the alert fires, CDC keeps flowing</summary>
+<p align="center"><img src="docs/images/23_alert_kafka_broker_down.png" width="85%"></p>
+</details>
+
+## Testing and results
+
+### End-to-end test
+
+`scripts/e2e_test.ps1` runs on the **live** system while the generator keeps writing. It inserts a customer and
+two orders, then updates one order and deletes the other, and follows them through every layer, checking the
+values and timing every hop.
+
+<p align="center"><img src="docs/images/25_e2e_summary_20_of_20.png" width="80%" alt="End-to-end test summary: 20 of 20 checks passed"></p>
+
+| Hop (after the PostgreSQL COMMIT) | Measured |
 |---|---|
-| Grafana dashboard "AtlasShop CDC Lakehouse" | http://localhost:3000 (admin / `GRAFANA_ADMIN_PASSWORD`) |
-| Prometheus alerts | http://localhost:9090/alerts |
-| Raw pipeline metrics | http://localhost:9500/metrics |
+| → Kafka (Debezium) | 0.2 – 0.6 s |
+| → Bronze (next 60 s sink commit) | 14.5 – 56.9 s |
+| → Silver (Spark MERGE through Airflow) | 89.6 s |
+| → **Gold** (asset-triggered dbt) | **112.7 s** |
 
-Metrics: `lakehouse-exporter` (PostgreSQL role/replication/slot lag, connectors, Spark, Iceberg files and
-snapshots, Silver/Gold freshness, Airflow runs), `kafka-exporter` (brokers, throughput, sink lag), MinIO native.
-15 alert rules in `monitoring/prometheus/alerts.yml`; the dashboard is generated by `monitoring/grafana/build_dashboard.py`.
+### Fault injection
 
-## Orchestration with Airflow (Phase 7)
+| Failure injected (with the workload running) | Result |
+|---|---|
+| PostgreSQL primary killed | replica promoted, writes continue, old primary rewound and rejoined |
+| Primary killed **while CDC streams** | Debezium resumes from the failover slot, no re-snapshot, still exactly-once |
+| Kafka broker killed | writes continue, 2,000 test messages, none lost |
+| MinIO node killed | same SHA-256 on read, new writes accepted, healing after restart |
+| Kafka Connect worker killed | tasks move to the other worker |
+| Unplanned laptop power-off | everything restarted by itself; 2,086,848 events still exactly-once |
 
-```powershell
-.\scripts\airflow_init_db.ps1                     # once: metadata database in the PostgreSQL cluster
-docker compose build airflow                       # Airflow 3.4.1 + Docker SDK
-docker compose up -d docker-proxy dbt-worker airflow
-.\scripts\airflow_status.ps1                       # containers, admin password, DAGs, pool, last runs
-.\scripts\airflow_run.ps1 lakehouse_bronze_to_silver   # run now and follow it (Gold follows automatically)
-.\scripts\airflow_run.ps1 lakehouse_maintenance
-```
+### Performance
 
-| DAG | Schedule | Tasks |
-|---|---|---|
-| `lakehouse_bronze_to_silver` | every 15 min | `preflight` (connectors RUNNING, self-healing restart, Spark, catalog) -> `silver_merge` (pool `spark_cluster`, outlet: Silver asset) |
-| `lakehouse_silver_to_gold` | **on the Silver asset** (data-aware) | `dbt_source_tests` (gate) -> `dbt_run` -> `dbt_test` -> `publish_kpis` (outlet: Gold asset) |
-| `lakehouse_maintenance` | daily 03:17 UTC | `maintain_bronze` -> `maintain_silver` -> `maintain_gold` (compaction, manifests, snapshot expiry) |
+| Benchmark | Result |
+|---|---|
+| Kafka producer, `acks=all`, RF 3, 1 KB records | 68,894 records/s (67 MB/s), p99 490 ms |
+| Kafka producer `acks=1` / consumer | 78,003 records/s / 116,178 msg/s |
+| Bronze compaction | ~190 files → 1 per table, same records |
+| Alert detection (broker down) | about 80 s |
 
-Airflow runs each step inside the container that owns the runtime (`spark-master`, `dbt-worker`, `trino`)
-through `docker-proxy`, which only allows container inspect + exec. UI: http://localhost:8080 (user `admin`).
+Every test, with the script that runs it, is listed in the [test matrix](docs/03_test_matrix.md).
 
-## First start on a new machine
+## Limitations
 
-```powershell
-copy .env.example .env      # .env is git-ignored; .env.example holds the dev defaults
-docker compose up -d
-```
+- **One machine.** All "nodes" are containers on one laptop: replication protects against process failures, not machine loss.
+- **Scripted failover.** PostgreSQL promotion is triggered by our scripts, not by Patroni; asynchronous replication can lose the last transactions.
+- **Batch-bound freshness.** Bronze is near real time, but Silver runs every 15 min (worst case about 17 min to Gold).
+- **Development security.** No TLS, Trino without authentication, dev credentials in `.env`.
+- **Tests are scripts.** No pytest unit tests; correctness is tested by scripts, dbt tests and the end-to-end test.
 
-## Gold layer with dbt + SQL with Trino (Phase 6)
+## Documentation
 
-```powershell
-docker compose up -d trino                         # Trino 484, UI http://localhost:8088
-docker compose --profile tools build dbt           # first time: dbt-trino image
-.\scripts\trino_status.ps1                         # nodes, schemas, tables + row counts
-.\scripts\dbt.ps1 debug                            # dbt -> Trino connection
-.\scripts\dbt.ps1 build                            # Gold models + all data tests
-.\scripts\trino_query.ps1 -All                     # analytics over time periods (trino/queries)
-.\scripts\trino_time_travel.ps1                    # Iceberg time travel (Silver + Gold)
-```
+| Document | Content |
+|---|---|
+| [Report (PDF)](docs/report/CSC5355_AtlasShop_CDC_Lakehouse_Report.pdf) | design, implementation, tests and limitations, with screenshots |
+| [Demo video](VIDEO_LINK) | the running platform, including the failure demos |
+| [Runbook](docs/04_runbook.md) | commands to build, start, check and break each component |
+| [Design decisions](docs/02_design_decisions.md) | 75 decisions with alternatives, reasons and textbook concepts |
+| [Test matrix](docs/03_test_matrix.md) | every test and its result |
+| [Project definition](docs/01_project_definition.md) | business case, functional and non-functional requirements |
 
-| Gold table | Grain | Content |
-|---|---|---|
-| `fct_orders` | order | status, channel, amount, items, payment; partitioned by `month(order_ts)` |
-| `dim_customers` | customer | lifetime value, orders, value tier |
-| `dim_products` | product | units sold, revenue, revenue rank |
-| `agg_daily_sales` | day x channel | orders, revenue, AOV, cancellations |
-| `agg_monthly_sales` | month | revenue, month-over-month growth, year-to-date |
-| `agg_region_segment` | quarter x region x segment | revenue, customers |
-| `agg_payment_methods` | payment method | amount share, refund rate |
+## Team
 
-Lineage graph (one self-contained file, no server): `.\scripts\dbt.ps1 docs generate --static`
-then `start dbt\target\static_index.html` (`dbt docs serve` is single-threaded and hangs with Chrome through Docker on Windows).
+| Member | GitHub |
+|---|---|
+| **Oussama Oukkassou** | [@oussamaUks](https://github.com/oussamaUks) |
+| **Mohammed Amine Rourrou** | |
 
-## Silver layer with Spark (Phase 5)
-
-```powershell
-docker compose build spark-master                 # first time: Spark 3.5 + Iceberg runtime jars (2-5 min)
-docker compose up -d spark-master spark-worker1 spark-worker2
-.\scripts\spark_status.ps1                        # 2 workers ALIVE, 4 cores
-.\scripts\spark_submit.ps1 bronze_inspect.py      # bronze schemas, events per operation, small files
-.\scripts\spark_submit.ps1 silver_merge.py        # Bronze -> Silver MERGE (incremental after the first run)
-.\scripts\silver_verify.ps1 -Pause                # Silver == PostgreSQL (rows + checksums)
-.\scripts\spark_submit.ps1 lake_maintenance.py    # compaction + manifests + snapshot expiry
-```
-
-| Layer | Content | Written by |
-|---|---|---|
-| `bronze.*` | append-only change log: every insert/update/delete + `_cdc` (op, Kafka offset, ts) | Kafka Connect Iceberg sink |
-| `silver.*` | current state of each table, deduplicated, typed timestamps, deletes applied; `orders`, `order_items`, `payments` partitioned by `months(order_ts)` | `spark/jobs/silver_merge.py` |
-| `silver.etl_checkpoints` | one row per table per run: bronze snapshot processed, events read, rows, duration | `silver_merge.py` |
-
-UIs: Spark master http://localhost:8090 · running job http://localhost:4040 · workers http://localhost:8091, :8092.
-
-## CDC pipeline: Kafka Connect, Debezium, Iceberg sink (Phase 4)
-
-```powershell
-docker compose build connect1 connect2          # first time: downloads the plugins from Maven Central (3-8 min)
-docker compose up -d connect1 connect2 kafka-ui
-.\scripts\connect_register.ps1      # registers pg-source (Debezium) + iceberg-bronze-sink
-.\scripts\connect_status.ps1        # workers, tasks, Debezium slot (+ synced copies), topics, lag, bronze tables
-.\scripts\cdc_trace.ps1             # latency of one INSERT: Postgres -> Kafka -> Iceberg
-.\scripts\cdc_verify.ps1 -Pause     # EXACTLY-ONCE check: Kafka events == Iceberg records, per table
-.\scripts\connect_failover.ps1      # kill a Connect worker: tasks move, data keeps flowing
-.\scripts\cdc_pg_failover.ps1      # kill the PostgreSQL primary WHILE CDC streams: Debezium resumes on the promoted
-                                    # replica from the synced failover slot (no re-snapshot); then pg_rejoin.ps1 -Node <old>
-.\scripts\minio_service_users.ps1  # least-privilege MinIO accounts (sink, catalog, Spark, Trino) - run once
-```
-
-```
-PostgreSQL (WAL, publication dbz_publication, slot debezium_slot)
-  -> Debezium source (1 task)        topics atlasshop.shop.{customers,products,orders,order_items,payments}
-  -> Kafka (6 partitions, RF=3, key = primary key, JSON + schema, lz4)
-  -> Iceberg sink (3 tasks, DebeziumTransform, commit every 60 s, exactly-once)
-  -> bronze.<table> on MinIO (Parquet + ZSTD, format v2, append-only change log with _cdc.op/ts/offset)
-```
-Connect REST API: http://localhost:18083/connectors - Kafka UI -> *Kafka Connect* tab.
-
-## Lakehouse storage: MinIO + Iceberg catalog (Phase 3)
-
-```powershell
-# existing Postgres cluster only (fresh clusters get it from postgres/init automatically):
-docker exec -i pg-primary psql -U postgres -f /docker-entrypoint-initdb.d/06_iceberg_catalog.sql
-
-docker compose up -d minio1 minio2 minio3 minio-lb iceberg-rest
-.\scripts\iceberg_init.ps1      # bucket 'warehouse' + namespaces bronze/silver/gold + smoke-test table
-.\scripts\minio_status.ps1      # nodes, 6 drives online, EC:3, buckets
-.\scripts\minio_failover.ps1    # kill minio3: read + write still work, identical SHA-256, healing
-```
-MinIO Console: **http://localhost:9001** (user `minio_admin`, password `minio_admin_pw`) -
-Iceberg catalog: **http://localhost:8181/v1/namespaces**
-
-| Component | Design | Fault tolerance |
-|---|---|---|
-| MinIO | 3 nodes x 2 drives, 1 erasure set of 6 drives, EC:3 (image: Chainguard build, see note) | read with >= 3 drives, write with >= 4 -> survives 1 node down |
-| minio-lb (nginx) | single endpoint, `least_conn`, retries next node | dead node skipped |
-| iceberg-rest | REST catalog, JDBC backend `iceberg_catalog` DB in Postgres | catalog metadata replicated with Postgres, multi-host JDBC URL |
-| Storage layout | bucket `warehouse`, namespaces `bronze`, `silver`, `gold`, Parquet + ZSTD | - |
-
-> **MinIO image note:** MinIO Inc. deleted the official `minio/minio` and `minio/mc` images from Docker Hub in September 2026
-> (`pull access denied`). This project uses Chainguard's maintained builds `cgr.dev/chainguard/minio` and
-> `cgr.dev/chainguard/minio-client` (same MinIO server, security-patched). They contain no shell, so `mc` runs in its own
-> short-lived container (see `scripts/minio_common.ps1`) and cluster health is checked by the nginx load balancer
-> (`/minio/health/cluster`).
-
-## Kafka cluster (Phase 2)
-
-```powershell
-docker compose up -d kafka1 kafka2 kafka3 kafka-ui
-docker compose ps                         # wait until the 3 brokers are (healthy)
-.\scripts\kafka_status.ps1                # brokers, Raft quorum, topics, under-replicated partitions
-.\scripts\kafka_failover.ps1              # kill a broker, keep producing, no loss, recovery
-.\scripts\kafka_failover.ps1 -MinIsrDemo  # + shows writes rejected when < min.insync.replicas
-.\scripts\kafka_perf.ps1                  # throughput benchmark acks=1 vs acks=all -> docs\logs
-```
-Kafka UI: **http://localhost:8085**
-
-| Setting | Value | Why |
-|---|---|---|
-| Mode | KRaft, 3 combined broker+controller nodes | no ZooKeeper; Raft quorum of 3 |
-| Replication factor | 3 | each partition stored on all 3 brokers |
-| min.insync.replicas | 2 | `acks=all` writes survive 1 broker failure |
-| Unclean leader election | disabled | no acknowledged data is ever lost |
-| Partitions per topic | 6 | consumer parallelism; CDC keyed by PK keeps per-row order |
-| Retention | 48 h | bounded disk; Iceberg keeps the full history |
-
-| Broker | Inside Docker | From Windows |
-|---|---|---|
-| kafka1 | kafka1:19092 | localhost:29092 |
-| kafka2 | kafka2:19092 | localhost:29093 |
-| kafka3 | kafka3:19092 | localhost:29094 |
-
-## PostgreSQL replication & failover (Phase 1)
-
-| Node | Port (host) | Role | How it is built |
-|---|---|---|---|
-| pg-primary | 5432 | read-write leader | official image + `postgres/init/*` |
-| pg-replica1 | 5433 | hot standby | `postgres/replica/entrypoint.sh` → `pg_basebackup -R -S replica1_slot` |
-| pg-replica2 | 5434 | hot standby | same, slot `replica2_slot` |
-
-- Asynchronous physical streaming replication, one replication slot per replica.
-- Clients (generator, later Debezium) use `host=pg-primary,pg-replica1,pg-replica2 target_session_attrs=read-write`, so they always reach the current leader.
-- `pg_failover.ps1`: kill primary -> `pg_promote()` on replica1 -> replica2 re-pointed to replica1.
-- `pg_rejoin.ps1`: the old primary is **rewound with `pg_rewind`** against the new primary (only changed blocks copied,
-  un-replicated writes discarded) and restarted as a **standby** -> back to 1 primary + 2 replicas, no reset.
-  Never just restart the old primary: it would be a second primary (split brain).
-- One-time on an existing cluster: `.\scripts\pg_enable_rewind.ps1` (persists `wal_log_hints=on`, `wal_keep_size=1GB`).
-
-## Source data model
-
-`customers` 1—* `orders` 1—* `order_items` *—1 `products`; `orders` 1—0..1 `payments`.
-`orders` and `order_items` are **RANGE partitioned by month on `order_ts`** (2025-01 … 2027-12 + default).
-See `docs/01_project_definition.md` for the requirements.
-
-## Generator options
-
-| Env var / flag | Default | Meaning |
-|---|---|---|
-| `GEN_RATE` / `--rate` | 5 | live transactions per second |
-| `GEN_BACKFILL_MONTHS` / `--months` | 12 | months of history to create |
-| `GEN_ORDERS_PER_DAY` / `--orders-per-day` | 500 | average historical orders per day (weekends ×1.3, month-end ×1.25) |
-| `GEN_CUSTOMERS` / `--customers` | 20000 | customers created by backfill |
-| `--duration` | 0 | seconds to stream (0 = forever) |
-| `--seed` | – | fixed random seed for reproducible test datasets |
-
-Live action mix: new order 45%, advance order status 30%, new customer 8%, product price/stock update 7%,
-customer update 5%, cancel 4%, hard delete 1%.
-
-## Credentials (dev only)
-
-| User | Password | Purpose |
-|---|---|---|
-| postgres | postgres_pw | admin |
-| shop_app | shop_app_pw | generator (DML only) |
-| debezium | debezium_pw | CDC (SELECT + REPLICATION) |
-| replicator | replicator_pw | streaming replicas |
+Course CSC5355, Al Akhawayn University in Ifrane, December 2026.
