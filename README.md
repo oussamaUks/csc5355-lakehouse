@@ -18,7 +18,7 @@ CSC5355 · Data Intensive and Applications · Al Akhawayn University in Ifrane �
 ![Grafana](https://img.shields.io/badge/Prometheus_+_Grafana-observability-F46800?logo=grafana&logoColor=white)
 
 **[📄 Report (PDF)](docs/report/CSC5355_AtlasShop_CDC_Lakehouse_Report.pdf)** ·
-**[🎬 Demo video](VIDEO_LINK)** ·
+**[🎬 Demo video](https://www.youtube.com/watch?v=aPq7HAf1WR8)** ·
 **[🧭 Runbook](docs/04_runbook.md)** ·
 **[🧠 75 design decisions](docs/02_design_decisions.md)** ·
 **[✅ Test matrix](docs/03_test_matrix.md)**
@@ -374,7 +374,7 @@ Every test, with the script that runs it, is listed in the [test matrix](docs/03
 | Document | Content |
 |---|---|
 | [Report (PDF)](docs/report/CSC5355_AtlasShop_CDC_Lakehouse_Report.pdf) | design, implementation, tests and limitations, with screenshots |
-| [Demo video](VIDEO_LINK) | the running platform, including the failure demos |
+| [Demo video](https://www.youtube.com/watch?v=aPq7HAf1WR8) | the running platform, including the failure demos |
 | [Runbook](docs/04_runbook.md) | commands to build, start, check and break each component |
 | [Design decisions](docs/02_design_decisions.md) | 75 decisions with alternatives, reasons and textbook concepts |
 | [Test matrix](docs/03_test_matrix.md) | every test and its result |
